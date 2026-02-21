@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -216,10 +217,36 @@ class NvrClient:
         self.ws_speeds = list(DEFAULT_WS_SPEEDS)
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        h = {"Timestamp": dt.datetime.now().isoformat(timespec="seconds")}
-        r = self.s.post(self.base + path, data=json.dumps(payload), headers=h, timeout=self.timeout)
-        r.raise_for_status()
-        return r.json()
+        last_err: Exception | None = None
+        for attempt in range(3):
+            h = {"Timestamp": dt.datetime.now().isoformat(timespec="seconds")}
+            try:
+                r = self.s.post(self.base + path, data=json.dumps(payload), headers=h, timeout=self.timeout)
+                r.raise_for_status()
+                return r.json()
+            except Exception as e:
+                last_err = e
+                # Rebuild session/socket pool and retry quickly.
+                self._reset_http_session()
+                if attempt < 2:
+                    time.sleep(0.25)
+        assert last_err is not None
+        raise last_err
+
+    def _reset_http_session(self) -> None:
+        # Some firmware behaves badly after WS playback and may poison keep-alive sockets.
+        # Rebuilding requests session avoids BadStatusLine on subsequent API calls.
+        old = self.s
+        cookies = requests.cookies.RequestsCookieJar()
+        for c in old.cookies:
+            cookies.set(c.name, c.value, path=c.path or "/", domain=c.domain)
+        try:
+            old.close()
+        except Exception:
+            pass
+        self.s = requests.Session()
+        self.s.headers.update({"Api-Version": "v4.0.0", "Content-Type": "application/json"})
+        self.s.cookies.update(cookies)
 
     def login(self) -> None:
         cap = self._post(
@@ -486,9 +513,11 @@ class NvrClient:
 
             if got_bytes >= 1024:
                 tmp.replace(out_file)
+                self._reset_http_session()
                 return True, f"ws /playback RAW stream ({got_bytes} B, speed={ws_speed})"
             tmp.unlink(missing_ok=True)
 
+        self._reset_http_session()
         return False, last_err
 
     async def _ws_probe_once(
@@ -589,6 +618,7 @@ class NvrClient:
             if rec:
                 break
         if not rec:
+            self._reset_http_session()
             return list(self.ws_speeds), "compat: brak rekordów do testu"
 
         tried = self._ws_speed_candidates()
@@ -602,6 +632,7 @@ class NvrClient:
 
         if not ok_rows:
             self.ws_speeds = list(DEFAULT_WS_SPEEDS)
+            self._reset_http_session()
             return list(self.ws_speeds), "compat: brak działających speed; fallback default | " + " ; ".join(notes)
 
         ok_rows.sort(key=lambda x: ((x[2] / x[1]) if x[1] > 0 else 0.0, x[0]), reverse=True)
@@ -609,6 +640,7 @@ class NvrClient:
         if 0 not in ordered:
             ordered.append(0)
         self.ws_speeds = ordered
+        self._reset_http_session()
         return ordered, "compat: " + " ; ".join(notes)
 
     def try_download_record_binary(self, record: dict[str, Any], out_file: Path) -> tuple[bool, str]:
